@@ -7,6 +7,288 @@
   <language>zh-cn</language>
   <atom:link href="https://penglei.github.io/feed.xml" rel="self" type="application/rss+xml"/>
   <item>
+    <title>OR-Tools 资源分配建模</title>
+    <link>https://penglei.github.io/posts/or-tools-bin-pack/</link>
+    <guid>https://penglei.github.io/posts/or-tools-bin-pack/</guid>
+    <pubDate>Tue, 15 Dec 2026 00:00:00 +0000</pubDate>
+    <description><![CDATA[ <div class="toc" id="toc">
+        <summary id="toctitle">
+            <span class="details">Table of Contents</span>
+        </summary> 
+        <nav class="inner"><ul>
+<li><a href="#建模方法" id="toc-建模方法">建模方法</a></li>
+<li><a href="#方案一二维布尔矩阵indicator"
+id="toc-方案一二维布尔矩阵indicator">方案一：二维布尔矩阵（Indicator）</a></li>
+<li><a href="#方案二interval-变量-cumulative-约束"
+id="toc-方案二interval-变量-cumulative-约束">方案二：Interval 变量 +
+Cumulative 约束</a></li>
+<li><a href="#处理异构容量需求归一化与动态查表"
+id="toc-处理异构容量需求归一化与动态查表">处理异构容量：需求归一化与动态查表</a>
+<ul>
+<li><a href="#完整实现" id="toc-完整实现">完整实现</a></li>
+</ul></li>
+<li><a href="#两种方案对比" id="toc-两种方案对比">两种方案对比</a></li>
+</ul></nav>
+      </div>
+      <div class="post-content"><p>用约束规划（CP-SAT）做资源分配时，建模方式直接决定了变量规模和求解效率。很多时候我们顺手写出来的二维
+0/1
+矩阵虽然好懂，但并不是最紧凑的表达。其实只要换个角度，把“空间分配”看成“时间调度”，就能用上
+CP-SAT 为调度场景专门优化的 Cumulative 约束。</p>
+<p>在真实线上服务管理的时候，我们常常会遇到把
+<span class="katex"><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:0.6833em;"></span><span class="mord mathnormal" style="margin-right:0.109em;">N</span></span></span></span>
+个任务分配到
+<span class="katex"><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:0.6833em;"></span><span class="mord mathnormal" style="margin-right:0.109em;">M</span></span></span></span>
+台容量不同的服务器上，要求每台服务器的负载不超过上限，这是一个典型的装箱（Bin
+Packing）问题：</p>
+<pre class="text"><code>任务 (CPU需求)                服务器 (CPU容量)
+┌─────────────┐              ┌─────────────────┐
+│ Task 0: 30  │              │ Server 0: 100   │
+│ Task 1: 50  │      ?       │ Server 1: 200   │
+│ Task 2: 40  │  ────────►   │ Server 2: 150   │
+│ Task 3: 60  │              └─────────────────┘
+│ Task 4: 20  │
+└─────────────┘
+</code></pre>
+<h2 id="建模方法">建模方法</h2>
+<h2
+id="方案一二维布尔矩阵indicator">方案一：二维布尔矩阵（Indicator）</h2>
+<p>最直接的建模方式是引入布尔变量 <code>assign[i][j]</code>，表示任务
+<code>i</code> 是否分配到服务器 <code>j</code>：</p>
+<pre class="text"><code>              Server 0   Server 1   Server 2
+            ┌──────────┬──────────┬──────────┐
+   Task 0   │    1     │    0     │    0     │
+   Task 1   │    0     │    1     │    0     │
+   Task 2   │    0     │    1     │    0     │
+   Task 3   │    0     │    0     │    1     │
+   Task 4   │    1     │    0     │    0     │
+            └──────────┴──────────┴──────────┘
+</code></pre>
+<p>代码基本是业务规则的直译：</p>
+<div class="sourceCode" id="cb3"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> ortools.sat.python <span class="im">import</span> cp_model</span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> indicator_model(items, domains):</span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>    model <span class="op">=</span> cp_model.CpModel()</span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>    num_items <span class="op">=</span> <span class="bu">len</span>(items)</span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>    num_domains <span class="op">=</span> <span class="bu">len</span>(domains)</span>
+<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>    <span class="co"># 二维布尔变量：assign[i][j] = 1 表示任务 i 分配到服务器 j</span></span>
+<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a>    assign <span class="op">=</span> [</span>
+<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a>        [model.new_bool_var(<span class="ss">f&quot;assign_</span><span class="sc">{</span>i<span class="sc">}</span><span class="ss">_</span><span class="sc">{</span>j<span class="sc">}</span><span class="ss">&quot;</span>) <span class="cf">for</span> j <span class="kw">in</span> <span class="bu">range</span>(num_domains)]</span>
+<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> i <span class="kw">in</span> <span class="bu">range</span>(num_items)</span>
+<span id="cb3-12"><a href="#cb3-12" aria-hidden="true" tabindex="-1"></a>    ]</span>
+<span id="cb3-13"><a href="#cb3-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb3-14"><a href="#cb3-14" aria-hidden="true" tabindex="-1"></a>    <span class="co"># 每个任务恰好分配到一台服务器</span></span>
+<span id="cb3-15"><a href="#cb3-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i <span class="kw">in</span> <span class="bu">range</span>(num_items):</span>
+<span id="cb3-16"><a href="#cb3-16" aria-hidden="true" tabindex="-1"></a>        model.add_exactly_one(assign[i])</span>
+<span id="cb3-17"><a href="#cb3-17" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb3-18"><a href="#cb3-18" aria-hidden="true" tabindex="-1"></a>    <span class="co"># 每台服务器的总负载不超过容量</span></span>
+<span id="cb3-19"><a href="#cb3-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> j <span class="kw">in</span> <span class="bu">range</span>(num_domains):</span>
+<span id="cb3-20"><a href="#cb3-20" aria-hidden="true" tabindex="-1"></a>        model.add(</span>
+<span id="cb3-21"><a href="#cb3-21" aria-hidden="true" tabindex="-1"></a>            <span class="bu">sum</span>(assign[i][j] <span class="op">*</span> items[i][<span class="st">&quot;cpu&quot;</span>] <span class="cf">for</span> i <span class="kw">in</span> <span class="bu">range</span>(num_items))</span>
+<span id="cb3-22"><a href="#cb3-22" aria-hidden="true" tabindex="-1"></a>            <span class="op">&lt;=</span> domains[j][<span class="st">&quot;cpu&quot;</span>]</span>
+<span id="cb3-23"><a href="#cb3-23" aria-hidden="true" tabindex="-1"></a>        )</span>
+<span id="cb3-24"><a href="#cb3-24" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb3-25"><a href="#cb3-25" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> model, assign</span></code></pre></div>
+<p>这种写法的优势在于可读性好、好调试，小规模验证足够用。但它存在扩展性问题：变量数量是
+<span class="katex"><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:1em;vertical-align:-0.25em;"></span><span class="mord mathnormal" style="margin-right:0.0278em;">O</span><span class="mopen">(</span><span class="mord mathnormal" style="margin-right:0.109em;">N</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">×</span><span class="mspace" style="margin-right:0.2222em;"></span></span><span class="base"><span class="strut" style="height:1em;vertical-align:-0.25em;"></span><span class="mord mathnormal" style="margin-right:0.109em;">M</span><span class="mclose">)</span></span></span></span>。如果扩展到
+1000 个任务、100 台服务器，光分配变量就要建 10 万个布尔变量。虽然 CP-SAT
+处理稀疏线性约束的能力很强，但在模型层面仍有压缩空间。</p>
+<hr />
+<h2 id="方案二interval-变量-cumulative-约束">方案二：Interval 变量 +
+Cumulative 约束</h2>
+<p>CP-SAT 中有一类
+<code>IntervalVar</code>，原本用于时间调度，描述任务在时间轴上的起点、长度和终点。</p>
+<p>如果把“时间轴”替换成“服务器编号轴”，每个任务就是一个长度（<code>size</code>）固定为
+1 的区间，它的起点(<code>start</code>)就代表被分配到的服务器索引：</p>
+<pre class="text"><code>            │   0      1       2
+server index│ ─────────────────────────►
+            │ ┌──┐
+Task 0 (30) │ │  │
+            │ └──┘
+            │         ┌──┐
+Task 1 (50) │         │  │
+            │         └──┘
+            │         ┌──┐
+Task 2 (40) │         │  │
+            │         └──┘
+            │                 ┌──┐
+Task 3 (60) │                 │  │
+            │                 └──┘
+            │ ┌──┐
+Task 4 (20) │ │  │
+            │ └──┘
+            │ ────    ────    ────
+demand:     │   50      90      60
+capacity:   │  100     200     150
+</code></pre>
+<p>这样一来，每个任务只需要一个整型变量和一个区间变量，变量数直接从
+<span class="katex"><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:1em;vertical-align:-0.25em;"></span><span class="mord mathnormal" style="margin-right:0.0278em;">O</span><span class="mopen">(</span><span class="mord mathnormal" style="margin-right:0.109em;">N</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">×</span><span class="mspace" style="margin-right:0.2222em;"></span></span><span class="base"><span class="strut" style="height:1em;vertical-align:-0.25em;"></span><span class="mord mathnormal" style="margin-right:0.109em;">M</span><span class="mclose">)</span></span></span></span>
+降到
+<span class="katex"><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:1em;vertical-align:-0.25em;"></span><span class="mord mathnormal" style="margin-right:0.0278em;">O</span><span class="mopen">(</span><span class="mord mathnormal" style="margin-right:0.109em;">N</span><span class="mclose">)</span></span></span></span>：</p>
+<div class="sourceCode" id="cb5"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> interval_model(items, domains):</span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a>    model <span class="op">=</span> cp_model.CpModel()</span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a>    num_items <span class="op">=</span> <span class="bu">len</span>(items)</span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>    num_domains <span class="op">=</span> <span class="bu">len</span>(domains)</span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a>    intervals <span class="op">=</span> []</span>
+<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i <span class="kw">in</span> <span class="bu">range</span>(num_items):</span>
+<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a>        <span class="co"># start 的取值即目标服务器的索引</span></span>
+<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a>        start <span class="op">=</span> model.new_int_var(<span class="dv">0</span>, num_domains <span class="op">-</span> <span class="dv">1</span>, <span class="ss">f&quot;domain_</span><span class="sc">{</span>i<span class="sc">}</span><span class="ss">&quot;</span>)</span>
+<span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a>        interval <span class="op">=</span> model.new_interval_var(start, <span class="dv">1</span>, start <span class="op">+</span> <span class="dv">1</span>, <span class="ss">f&quot;interval_</span><span class="sc">{</span>i<span class="sc">}</span><span class="ss">&quot;</span>)</span>
+<span id="cb5-11"><a href="#cb5-11" aria-hidden="true" tabindex="-1"></a>        intervals.append(interval)</span>
+<span id="cb5-12"><a href="#cb5-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-13"><a href="#cb5-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> model, intervals</span></code></pre></div>
+<p>上面的代码只表达了“任务去哪台服务器”，还没限制负载。把变量换成
+Interval 的真正用意，是为了借用调度里的
+Cumulative（累积约束）：它保证坐标轴上任意一点，覆盖该点的任务需求之和不超过上限，正好对应单台服务器的容量限制。</p>
+<hr />
+<h2
+id="处理异构容量需求归一化与动态查表">处理异构容量：需求归一化与动态查表</h2>
+<p>直接套用 <code>add_cumulative</code>
+会碰到一个限制：它只接受<strong>单一的全局容量上限</strong>，而这里的服务器容量各不相同（100、200、150）。</p>
+<p>要绕过这个限制，<strong>可以把绝对负载换算成占用比例</strong>。只要把任务需求按目标服务器的容量缩放到统一基准
+ratio（比如 100 表示百分比），所有服务器的上限就都统一成了 ratio：</p>
+<p><span class="katex-display"><span class="katex"><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:1.0044em;vertical-align:-0.31em;"></span><span class="mord text"><span class="mord">scaled_demand</span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">=</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:2.2519em;vertical-align:-0.8804em;"></span><span class="mord"><span class="mopen nulldelimiter"></span><span class="mfrac"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" style="height:1.3714em;"><span style="top:-2.314em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord text"><span class="mord">capacity</span></span></span></span><span style="top:-3.23em;"><span class="pstrut" style="height:3em;"></span><span class="frac-line" style="border-bottom-width:0.04em;"></span></span><span style="top:-3.677em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord text"><span class="mord">demand</span></span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">×</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mord text"><span class="mord">ratio</span></span></span></span></span><span class="vlist-s">​</span></span><span class="vlist-r"><span class="vlist" style="height:0.8804em;"><span></span></span></span></span></span><span class="mclose nulldelimiter"></span></span></span></span></span></span></p>
+<p>以需求为 50 的 Task 1、<code>ratio = 100</code> 为例：</p>
+<ul>
+<li>分到 Server 0（容量 100）：<code>50 * 100 / 100 = 50</code>（占
+50%）</li>
+<li>分到 Server 1（容量 200）：<code>50 * 100 / 200 = 25</code>（占
+25%）</li>
+<li>分到 Server 2（容量 150）：<code>50 * 100 / 150 = 33</code>（占
+33%）</li>
+</ul>
+<p>比例公式本身不复杂，这套方案真正的难点在于：<strong>分母 capacity
+取决于最终的分配结果</strong>，而这在建模阶段(求解前)是未知的。这意味着我们没法提前算好
+scaled_demand，而是必须把“按分配结果查容量、再做除法”
+这套计算逻辑本身写成约束，交给求解器在搜索时动态维护。</p>
+<p>对于一台服务器，它的总容量是已知的，我们拿到服务器下标<code>start</code>后，可以直接从容量数组中查出它的容量（<code>capacities[start]</code>）。但在这里，<code>start</code>
+是求解器里的决策变量，没法直接当列表下标用。CP-SAT
+中有一种约束类型（<strong>add_element</strong>）可以用来描述这种动态场景：它相当于把
+<code>capacity = capacities[start]</code>
+写成一条约束，让求解器在搜索时自动维护对应关系。</p>
+<p>在这基础之上，我们基于cumulative建立完整约束的步骤如下：</p>
+<ol type="1">
+<li>取 <code>interval.start_expr()</code> 作为服务器索引；</li>
+<li>用 <code>add_element</code> 将索引映射到
+<code>capacity_var</code>；</li>
+<li>用 <code>add_division_equality</code> 计算缩放后的需求；</li>
+<li>用 <code>add_cumulative</code> 约束所有缩放需求之和不超过
+<code>ratio</code>。</li>
+</ol>
+<h3 id="完整实现">完整实现</h3>
+<div class="sourceCode" id="cb6"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> add_resource_capacity_constraint(</span>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>    model: cp_model.CpModel,</span>
+<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a>    assign_interval_vars,</span>
+<span id="cb6-4"><a href="#cb6-4" aria-hidden="true" tabindex="-1"></a>    resource_type: <span class="bu">str</span>,</span>
+<span id="cb6-5"><a href="#cb6-5" aria-hidden="true" tabindex="-1"></a>    ratio: <span class="bu">int</span>,</span>
+<span id="cb6-6"><a href="#cb6-6" aria-hidden="true" tabindex="-1"></a>    items,</span>
+<span id="cb6-7"><a href="#cb6-7" aria-hidden="true" tabindex="-1"></a>    domains,</span>
+<span id="cb6-8"><a href="#cb6-8" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb6-9"><a href="#cb6-9" aria-hidden="true" tabindex="-1"></a>    domain_resources <span class="op">=</span> [d[resource_type] <span class="cf">for</span> d <span class="kw">in</span> domains]</span>
+<span id="cb6-10"><a href="#cb6-10" aria-hidden="true" tabindex="-1"></a>    scaled_demands <span class="op">=</span> []</span>
+<span id="cb6-11"><a href="#cb6-11" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb6-12"><a href="#cb6-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i, item <span class="kw">in</span> <span class="bu">enumerate</span>(items):</span>
+<span id="cb6-13"><a href="#cb6-13" aria-hidden="true" tabindex="-1"></a>        demand <span class="op">=</span> item[resource_type]</span>
+<span id="cb6-14"><a href="#cb6-14" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb6-15"><a href="#cb6-15" aria-hidden="true" tabindex="-1"></a>        <span class="co"># 1. 动态查表：根据分配到的服务器索引获取对应容量</span></span>
+<span id="cb6-16"><a href="#cb6-16" aria-hidden="true" tabindex="-1"></a>        capacity_var <span class="op">=</span> model.new_int_var_from_domain(</span>
+<span id="cb6-17"><a href="#cb6-17" aria-hidden="true" tabindex="-1"></a>            cp_model.Domain.FromValues(domain_resources),</span>
+<span id="cb6-18"><a href="#cb6-18" aria-hidden="true" tabindex="-1"></a>            <span class="ss">f&quot;capacity_</span><span class="sc">{</span>resource_type<span class="sc">}</span><span class="ss">_</span><span class="sc">{</span>i<span class="sc">}</span><span class="ss">&quot;</span>,</span>
+<span id="cb6-19"><a href="#cb6-19" aria-hidden="true" tabindex="-1"></a>        )</span>
+<span id="cb6-20"><a href="#cb6-20" aria-hidden="true" tabindex="-1"></a>        domain_index <span class="op">=</span> assign_interval_vars[i].start_expr()</span>
+<span id="cb6-21"><a href="#cb6-21" aria-hidden="true" tabindex="-1"></a>        model.add_element(</span>
+<span id="cb6-22"><a href="#cb6-22" aria-hidden="true" tabindex="-1"></a>            index<span class="op">=</span>domain_index,</span>
+<span id="cb6-23"><a href="#cb6-23" aria-hidden="true" tabindex="-1"></a>            expressions<span class="op">=</span>domain_resources,</span>
+<span id="cb6-24"><a href="#cb6-24" aria-hidden="true" tabindex="-1"></a>            target<span class="op">=</span>capacity_var,</span>
+<span id="cb6-25"><a href="#cb6-25" aria-hidden="true" tabindex="-1"></a>        )</span>
+<span id="cb6-26"><a href="#cb6-26" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb6-27"><a href="#cb6-27" aria-hidden="true" tabindex="-1"></a>        <span class="co"># 2. 按比例缩放需求：scaled = demand * ratio // capacity</span></span>
+<span id="cb6-28"><a href="#cb6-28" aria-hidden="true" tabindex="-1"></a>        scaled <span class="op">=</span> model.new_int_var(<span class="dv">0</span>, ratio, <span class="ss">f&quot;scaled_</span><span class="sc">{</span>resource_type<span class="sc">}</span><span class="ss">_</span><span class="sc">{</span>i<span class="sc">}</span><span class="ss">&quot;</span>)</span>
+<span id="cb6-29"><a href="#cb6-29" aria-hidden="true" tabindex="-1"></a>        model.add_division_equality(scaled, demand <span class="op">*</span> ratio, capacity_var)</span>
+<span id="cb6-30"><a href="#cb6-30" aria-hidden="true" tabindex="-1"></a>        scaled_demands.append(scaled)</span>
+<span id="cb6-31"><a href="#cb6-31" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb6-32"><a href="#cb6-32" aria-hidden="true" tabindex="-1"></a>    <span class="co"># 3. 统一上限为 ratio，施加累积约束</span></span>
+<span id="cb6-33"><a href="#cb6-33" aria-hidden="true" tabindex="-1"></a>    model.add_cumulative(assign_interval_vars, scaled_demands, ratio)</span></code></pre></div>
+<blockquote>
+<p><strong>精度提示：</strong> <code>add_division_equality</code>
+执行的是整数截断除法（向下取整）。如果 <code>ratio</code> 取值太小（比如
+100），多个任务的向下取整误差累加后，可能导致实际负载轻微超出服务器容量。实际使用时建议把
+<code>ratio</code> 设大一些（如
+<code>10000</code>），或在分子上做向上取整处理（<code>demand * ratio + capacity_var - 1</code>）。</p>
+</blockquote>
+<p>这种写法在多维资源场景下复用很方便，CPU、内存、GPU 共享同一套
+<code>intervals</code> 分配变量，分别挂载约束即可：</p>
+<div class="sourceCode" id="cb7"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a>add_resource_capacity_constraint(model, intervals, <span class="st">&quot;cpu&quot;</span>, <span class="dv">10000</span>, items, domains)</span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>add_resource_capacity_constraint(model, intervals, <span class="st">&quot;memory&quot;</span>, <span class="dv">10000</span>, items, domains)</span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a>add_resource_capacity_constraint(model, intervals, <span class="st">&quot;gpu&quot;</span>, <span class="dv">10000</span>, items, domains)</span></code></pre></div>
+<h2 id="两种方案对比">两种方案对比</h2>
+<p><em>二维布尔矩阵</em> 和 <em>Cumulative
+约束</em>建模在表达能力上基本等价。如果任务和服务器数量不大，或者业务里还有大量“任务
+A 和任务 B
+不能同机”“某任务只能跑在特定子集”这类细粒度逻辑，二维布尔矩阵写起来更顺手；当资源维度多、规模上去后，借助
+<code>Interval</code> + <code>Cumulative</code>
+往往能得到更紧凑的模型。</p>
+<p>两种建模方式只是把复杂度放在了不同的地方。二维布尔矩阵结构直白、结果精确，代价是变量数随
+<span class="katex"><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:0.7667em;vertical-align:-0.0833em;"></span><span class="mord mathnormal" style="margin-right:0.109em;">N</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">×</span><span class="mspace" style="margin-right:0.2222em;"></span></span><span class="base"><span class="strut" style="height:0.6833em;"></span><span class="mord mathnormal" style="margin-right:0.109em;">M</span></span></span></span>
+增长；Interval + Cumulative
+压低了变量规模，也能利用调度专用的传播算法，但在建模上多绕了一层归一化和查表。</p>
+<p>两种建模方式差异对比：</p>
+<div class="md-table-wrapper">
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>维度</th>
+<th>Indicator（二维布尔矩阵）</th>
+<th>Interval + Cumulative</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>变量结构</strong></td>
+<td>二维布尔矩阵 <code>assign[i][j]</code></td>
+<td>一维区间数组 <code>intervals[i]</code></td>
+</tr>
+<tr>
+<td><strong>变量数量</strong></td>
+<td><span class="katex"><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:1em;vertical-align:-0.25em;"></span><span class="mord mathnormal" style="margin-right:0.0278em;">O</span><span class="mopen">(</span><span class="mord mathnormal" style="margin-right:0.109em;">N</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">×</span><span class="mspace" style="margin-right:0.2222em;"></span></span><span class="base"><span class="strut" style="height:1em;vertical-align:-0.25em;"></span><span class="mord mathnormal" style="margin-right:0.109em;">M</span><span class="mclose">)</span></span></span></span></td>
+<td><span class="katex"><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:1em;vertical-align:-0.25em;"></span><span class="mord mathnormal" style="margin-right:0.0278em;">O</span><span class="mopen">(</span><span class="mord mathnormal" style="margin-right:0.109em;">N</span><span class="mclose">)</span></span></span></span>（含辅助查表与除法变量）</td>
+</tr>
+<tr>
+<td><strong>约束形式</strong></td>
+<td>线性不等式求和</td>
+<td><code>add_cumulative</code> + <code>add_element</code> + 除法</td>
+</tr>
+<tr>
+<td><strong>传播机制</strong></td>
+<td>通用线性约束传播</td>
+<td>专用调度传播（如 Timetable、Edge-Finding）</td>
+</tr>
+<tr>
+<td><strong>精度</strong></td>
+<td>精确整数</td>
+<td>存在整数除法截断误差（需控制 <code>ratio</code>）</td>
+</tr>
+<tr>
+<td><strong>适用场景</strong></td>
+<td>中小规模、追求可读性、需要精确约束</td>
+<td>大规模、多资源维度、需要压缩变量空间</td>
+</tr>
+</tbody>
+</table>
+</div></div>
+  ]]></description>
+  </item>
+  <item>
     <title>浮点数转换</title>
     <link>https://penglei.github.io/posts/float-parse-print/</link>
     <guid>https://penglei.github.io/posts/float-parse-print/</guid>
